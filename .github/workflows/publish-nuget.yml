@@ -10,6 +10,8 @@ on:
         required: true
         type: string
 
+permissions: {}
+
 jobs:
   publish:
     if: github.event_name == 'release' || github.ref == 'refs/heads/main'
