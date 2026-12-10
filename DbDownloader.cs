@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,7 +18,13 @@ namespace SVF.PropDbReader
     /// </summary>
     public class DbDownloader : IDisposable
     {
-        private static readonly HttpClient SharedHttpClient = new();
+        // Cookies are forwarded by hand per request. A shared cookie container would replay
+        // one caller's signed cookies on another caller's requests.
+        private static readonly HttpClient SharedHttpClient = new(new SocketsHttpHandler
+        {
+            UseCookies = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        });
 
         private readonly string _accessToken;
         private readonly string _region;
@@ -57,33 +65,46 @@ namespace SVF.PropDbReader
         {
             ArgumentNullException.ThrowIfNull(urn);
 
-            string safeUrn = SanitizeFilename(urn);
-            string cacheFile = Path.Combine(_cacheDir, $"{safeUrn}_properties.sdb");
+            // The manifest request runs on every call, including cache hits, so a token that
+            // has no access to the model cannot read a copy cached by another caller.
+            var derivativeUrn = await FindPropertyDatabaseDerivativeUrnAsync(urn, _accessToken).ConfigureAwait(false);
+
+            if (derivativeUrn == null)
+                return null;
+
+            string cacheName = GetCacheFileName(urn);
+            string cacheFile = Path.Combine(_cacheDir, cacheName);
 
             if (!IsFileValid(cacheFile))
             {
-                var derivativeUrn = await FindPropertyDatabaseDerivativeUrnAsync(urn, _accessToken).ConfigureAwait(false);
-
-                if (derivativeUrn == null)
-                    return null;
-
-                string tempDownloadPath = Path.Combine(_cacheDir, $"{safeUrn}_temp.sdb");
-                await DownloadDerivativeWithCookiesAsync(urn, derivativeUrn, _accessToken, tempDownloadPath, cancellationToken).ConfigureAwait(false);
-
-                if (IsFileValid(tempDownloadPath))
+                // Unique per download so concurrent requests for one model do not collide.
+                string tempDownloadPath = Path.Combine(_cacheDir, $"{Guid.NewGuid():N}.tmp");
+                try
                 {
-                    if (File.Exists(cacheFile))
-                        File.Delete(cacheFile);
-                    File.Move(tempDownloadPath, cacheFile);
+                    await DownloadDerivativeWithCookiesAsync(urn, derivativeUrn, _accessToken, tempDownloadPath, cancellationToken).ConfigureAwait(false);
+
+                    if (!IsFileValid(tempDownloadPath))
+                        return null;
+
+                    File.Move(tempDownloadPath, cacheFile, overwrite: true);
                 }
-                else
+                finally
                 {
                     if (File.Exists(tempDownloadPath))
                         File.Delete(tempDownloadPath);
-                    return null;
                 }
             }
             return cacheFile;
+        }
+
+        /// <summary>
+        /// Builds the cache file name. URNs are case-sensitive Base64, so the name is keyed on a hash
+        /// of the exact URN: the sanitized form alone maps different models to the same file.
+        /// </summary>
+        internal static string GetCacheFileName(string urn)
+        {
+            string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(urn)));
+            return $"{hash}_properties.sdb";
         }
 
         /// <summary>
@@ -140,13 +161,15 @@ namespace SVF.PropDbReader
             using var jsonStream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var doc = await JsonDocument.ParseAsync(jsonStream, cancellationToken: cancellationToken).ConfigureAwait(false);
             var fileUrl = doc.RootElement.GetProperty("url").GetString();
+            if (!Uri.TryCreate(fileUrl, UriKind.Absolute, out var fileUri) || fileUri.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("The derivative download URL is not an HTTPS URL.");
 
             var cookies = string.Join("; ",
                 resp.Headers.TryGetValues("Set-Cookie", out var setCookies)
                     ? setCookies.Select(c => c.Split(';')[0])
                     : Array.Empty<string>());
 
-            var fileReq = new HttpRequestMessage(HttpMethod.Get, fileUrl);
+            var fileReq = new HttpRequestMessage(HttpMethod.Get, fileUri);
             if (!string.IsNullOrEmpty(cookies))
                 fileReq.Headers.Add("Cookie", cookies);
 

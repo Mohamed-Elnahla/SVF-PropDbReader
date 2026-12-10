@@ -15,14 +15,31 @@ namespace APSToolkit
         private int[] Entries { get; set; }
         private ISvfManifestType[] Types { get; set; }
 
+        // Upper bound for an inflated pack file, to stop a decompression bomb exhausting memory.
+        private const int MaxDecompressedBytes = 1024 * 1024 * 1024;
+
         public static byte[] DecompressBuffer(byte[] inputBuffer)
         {
-            if (inputBuffer[0] == 31 && inputBuffer[1] == 139)
+            return DecompressBuffer(inputBuffer, MaxDecompressedBytes);
+        }
+
+        internal static byte[] DecompressBuffer(byte[] inputBuffer, int maxBytes)
+        {
+            if (inputBuffer.Length >= 2 && inputBuffer[0] == 31 && inputBuffer[1] == 139)
             {
                 using (var compressedStream = new MemoryStream(inputBuffer))
+                using (var gzip = new GZipInputStream(compressedStream))
                 using (var resultStream = new MemoryStream())
                 {
-                    GZip.Decompress(compressedStream, resultStream, true);
+                    var chunk = new byte[81920];
+                    int read;
+                    while ((read = gzip.Read(chunk, 0, chunk.Length)) > 0)
+                    {
+                        if (resultStream.Length + read > maxBytes)
+                            throw new InvalidDataException("Decompressed pack file exceeds the size limit.");
+                        resultStream.Write(chunk, 0, read);
+                    }
+
                     return resultStream.ToArray();
                 }
             }
@@ -49,6 +66,9 @@ namespace APSToolkit
             // Populate entries
             this.Seek((int)entriesOffset);
             int entriesCount = this.GetVarint();
+            // Counts come from the file: check them against its size before allocating.
+            if (entriesCount < 0 || entriesCount > this.Length / 4)
+                throw new InvalidDataException("Invalid pack file: bad entry count.");
             this.Entries = new int[entriesCount];
             for (int i = 0; i < entriesCount; i++)
             {
@@ -58,6 +78,8 @@ namespace APSToolkit
             // Populate type sets
             this.Seek((int)typesOffset);
             int typesCount = this.GetVarint();
+            if (typesCount < 0 || typesCount > this.Length / 3)
+                throw new InvalidDataException("Invalid pack file: bad type count.");
             this.Types = new ISvfManifestType[typesCount];
             for (int i = 0; i < typesCount; i++)
             {
