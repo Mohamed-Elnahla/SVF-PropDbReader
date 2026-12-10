@@ -3,14 +3,41 @@ name: Publish NuGet
 on:
   release:
     types: [ published ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Tag of an existing published GitHub release
+        required: true
+        type: string
+
+permissions: {}
 
 jobs:
   publish:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
+    - name: Verify manual release tag
+      if: github.event_name == 'workflow_dispatch'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+      run: |
+        published_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft,tagName --jq 'select(.isDraft == false).tagName' -- "$RELEASE_TAG")
+        if [[ -z "$RELEASE_TAG" || "$published_tag" != "$RELEASE_TAG" ]]; then
+          echo "Choose the tag of a published release." >&2
+          exit 1
+        fi
+
     - name: Checkout
       uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+        persist-credentials: false
 
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
@@ -29,5 +56,13 @@ jobs:
     - name: Pack
       run: dotnet pack --configuration Release --no-build --output ./nupkg
 
+    - name: Log in to NuGet.org
+      id: nuget-login
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+      with:
+        user: Mohamed.Elnahla
+
     - name: Push to NuGet.org
-      run: dotnet nuget push ./nupkg/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+      env:
+        NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+      run: dotnet nuget push ./nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
