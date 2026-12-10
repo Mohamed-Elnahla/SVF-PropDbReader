@@ -284,13 +284,30 @@ public static class Derivatives
             else
             {
                 // combine with selected local path
-                string pathToSave = Path.Combine(folderPath, resource.LocalPath);
+                string pathToSave = ResolveInside(folderPath, resource.LocalPath);
                 // ensure local dir exists
                 Directory.CreateDirectory(Path.GetDirectoryName(pathToSave));
                 // save file
                 File.WriteAllBytes(pathToSave, response.RawBytes);
             }
         }
+    }
+
+    /// <summary>
+    /// Combines a folder with a path taken from a derivative manifest, rejecting any path
+    /// that would land outside the folder.
+    /// </summary>
+    internal static string ResolveInside(string folderPath, string relativePath)
+    {
+        string root = Path.GetFullPath(folderPath);
+        if (!Path.EndsInDirectorySeparator(root))
+            root += Path.DirectorySeparatorChar;
+
+        string fullPath = Path.GetFullPath(Path.Combine(root, relativePath));
+        if (!fullPath.StartsWith(root, StringComparison.Ordinal))
+            throw new InvalidDataException($"Derivative path escapes the target folder: {relativePath}");
+
+        return fullPath;
     }
 
     /// <summary>

@@ -252,7 +252,7 @@ namespace SVF.PropDbReader
 
             _dbPath = dbPath;
             _deleteDbOnDispose = deleteDbOnDispose;
-            _connection = new SqliteConnection($"Data Source={_dbPath};Mode=ReadOnly;Pooling=False");
+            _connection = new SqliteConnection(BuildConnectionString(_dbPath, SqliteOpenMode.ReadOnly));
             _connection.Open();
         }
 
@@ -270,7 +270,8 @@ namespace SVF.PropDbReader
             var cache = new Dictionary<long, Dictionary<string, object?>>();
             var props = await GetPropertiesForDbIdAsync(dbId, cancellationToken).ConfigureAwait(false);
             cache[dbId] = props;
-            return await MergeParentPropertiesAsync(props, cache, cancellationToken).ConfigureAwait(false);
+            var visited = new HashSet<long> { dbId };
+            return await MergeParentPropertiesAsync(props, cache, visited, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -306,16 +307,17 @@ namespace SVF.PropDbReader
         private async Task<Dictionary<string, object?>> MergeParentPropertiesAsync(
             Dictionary<string, object?> childProps,
             Dictionary<long, Dictionary<string, object?>> cache,
+            HashSet<long> visited,
             CancellationToken cancellationToken)
         {
-            if (childProps.TryGetValue(ParentKey, out var parentDbIdObj) && parentDbIdObj is long parentDbId)
+            if (childProps.TryGetValue(ParentKey, out var parentDbIdObj) && parentDbIdObj is long parentDbId && visited.Add(parentDbId))
             {
                 if (!cache.TryGetValue(parentDbId, out var parentProps))
                 {
                     parentProps = await GetPropertiesForDbIdAsync(parentDbId, cancellationToken).ConfigureAwait(false);
                     cache[parentDbId] = parentProps;
                 }
-                parentProps = await MergeParentPropertiesAsync(parentProps, cache, cancellationToken).ConfigureAwait(false);
+                parentProps = await MergeParentPropertiesAsync(parentProps, cache, visited, cancellationToken).ConfigureAwait(false);
                 foreach (var kv in parentProps)
                 {
                     if (!childProps.ContainsKey(kv.Key))
@@ -585,6 +587,7 @@ namespace SVF.PropDbReader
 
         /// <summary>
         /// Executes a custom SQL query with parameters and returns the results as a list of dictionaries (column name to value).
+        /// The SQL text runs as written: never build it from untrusted input; pass values through <paramref name="parameters"/>.
         /// </summary>
         /// <param name="sql">The SQL query string to execute.</param>
         /// <param name="parameters">Optional dictionary of parameter name-value pairs (parameter names should include the $ prefix).</param>
@@ -1014,7 +1017,7 @@ namespace SVF.PropDbReader
             ArgumentNullException.ThrowIfNull(locations);
 
             // Open a separate read-write connection just for this operation
-            using var rwConn = new SqliteConnection($"Data Source={dbPath};Mode=ReadWrite;Pooling=False");
+            using var rwConn = new SqliteConnection(BuildConnectionString(dbPath, SqliteOpenMode.ReadWrite));
             await rwConn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
             using var transaction = rwConn.BeginTransaction();
@@ -1154,6 +1157,10 @@ namespace SVF.PropDbReader
         #endregion
 
         #region Helpers
+
+        // The builder quotes the path, so a path containing ';' cannot add connection options.
+        private static string BuildConnectionString(string dbPath, SqliteOpenMode mode) =>
+            new SqliteConnectionStringBuilder { DataSource = dbPath, Mode = mode, Pooling = false }.ToString();
 
         /// <summary>
         /// Creates a <see cref="SqliteCommand"/> configured with the category/displayName filter query.
